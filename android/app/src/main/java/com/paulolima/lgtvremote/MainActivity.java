@@ -1,0 +1,734 @@
+package com.paulolima.lgtvremote;
+
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+import android.view.HapticFeedbackConstants;
+import android.view.Window;
+import android.view.WindowManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.WebSocket;
+import okhttp3.WebSocketListener;
+
+public class MainActivity extends Activity {
+
+    private static final String ASSET_URL = "file:///android_asset/index.html";
+    private static final String KEYSTORE_ALIAS = "lgtv_client_key_aes";
+
+    // No default pin: the TV certificate is pinned on first pairing (TOFU), after checking
+    // CN=LGE TV SSG and the LG intermediate CA below.
+    private static final String DEFAULT_LEAF_SHA256 = "";
+    private static final String LG_INTERMEDIATE_SHA256 = "E2BD6464D3F51C1B95B7697D9D6773C33D9412EBA0299C568C34937D3FE68AA0";
+
+    private static final Pattern BUTTON_PATTERN = Pattern.compile("^[A-Z0-9_]{1,18}$");
+    private static final Pattern MAC_PATTERN = Pattern.compile("^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$");
+    private static final Pattern POINTER_PATH_PATTERN = Pattern.compile("^/resources/[A-Za-z0-9._/-]+/netinput\\.pointer\\.sock$");
+    private static final Pattern APP_ID_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,80}$");
+    private static final Pattern HDMI_PATTERN = Pattern.compile("^HDMI_[1-4]$");
+
+    private static final Set<String> ALLOWED_SSAP_URIS = new HashSet<>(Arrays.asList(
+        "ssap://system/turnOff",
+        "ssap://com.webos.service.tvpower/power/turnOffScreen",
+        "ssap://com.webos.service.tvpower/power/turnOnScreen",
+        "ssap://audio/volumeUp",
+        "ssap://audio/volumeDown",
+        "ssap://audio/setMute",
+        "ssap://tv/channelUp",
+        "ssap://tv/channelDown",
+        "ssap://media.controls/play",
+        "ssap://media.controls/pause",
+        "ssap://media.controls/stop",
+        "ssap://media.controls/rewind",
+        "ssap://media.controls/fastForward",
+        "ssap://system.launcher/launch",
+        "ssap://tv/switchInput",
+        "ssap://ime/insertText",
+        "ssap://ime/sendEnterKey",
+        "ssap://ime/deleteCharacters"
+    ));
+
+    private WebView webView;
+    private OkHttpClient okHttpClient;
+    private WebSocket mainWs;
+    private WebSocket pointerWs;
+    private SharedPreferences prefs;
+    private boolean pageLoaded = false;
+    private boolean isConnected = false;
+    private final Handler bgHandler = new Handler(Looper.getMainLooper());
+    private final Runnable bgDisconnectTask = this::disconnectSockets;
+
+    private String currentIp = "192.168.1.100";
+    private final String currentPort = "3001"; // Fixado em WSS TLS 3001
+    private String currentMac = "AA:BB:CC:DD:EE:FF";
+    private String currentClientKey = "";
+    private String pinnedLeafSha256 = DEFAULT_LEAF_SHA256;
+    private int reqId = 1;
+
+    @SuppressLint("SetJavaScriptEnabled")
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        Window window = getWindow();
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        window.setStatusBarColor(Color.parseColor("#0B0D12"));
+        window.setNavigationBarColor(Color.parseColor("#11141C"));
+
+        prefs = getSharedPreferences("lgtv_sec_prefs", Context.MODE_PRIVATE);
+        String savedIp = prefs.getString("ip", "192.168.1.100");
+        currentIp = isValidPrivateIpv4(savedIp) ? savedIp : "192.168.1.100";
+        String savedMac = prefs.getString("mac", "AA:BB:CC:DD:EE:FF");
+        currentMac = isValidMac(savedMac) ? savedMac : "AA:BB:CC:DD:EE:FF";
+        pinnedLeafSha256 = prefs.getString("cert_pin_sha256", DEFAULT_LEAF_SHA256);
+        currentClientKey = loadEncryptedClientKey();
+
+        initPinnedOkHttp();
+
+        WebView.setWebContentsDebuggingEnabled(false);
+        webView = new WebView(this);
+        webView.setBackgroundColor(Color.parseColor("#0B0D12"));
+        webView.setFilterTouchesWhenObscured(true); // Anti-Tapjacking (bloqueia toque com overlay na tela)
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(false);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setAllowFileAccessFromFileURLs(false);
+        settings.setAllowUniversalAccessFromFileURLs(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+
+        webView.addJavascriptInterface(new LgNativeBridge(), "LgNative");
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return true; // Bloqueia qualquer navegação externa
+            }
+
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                String url = request.getUrl().toString();
+                if (!ASSET_URL.equals(url)) {
+                    return new WebResourceResponse("text/plain", "UTF-8", null);
+                }
+                return super.shouldInterceptRequest(view, request);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                pageLoaded = true;
+                pushConfigToUi();
+                connectTv(currentIp, currentClientKey);
+            }
+        });
+
+        setContentView(webView);
+        webView.loadUrl(ASSET_URL);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        bgHandler.removeCallbacks(bgDisconnectTask);
+        if (pageLoaded && !isConnected) {
+            connectTv(currentIp, currentClientKey);
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        // Mantém conectado por 5 min ao alternar de tela/app no celular; desconecta se ficar inativo
+        bgHandler.removeCallbacks(bgDisconnectTask);
+        bgHandler.postDelayed(bgDisconnectTask, 5 * 60 * 1000L);
+        super.onStop();
+    }
+
+    // Validação estrita de IPv4 privado RFC1918 (192.168.x.x, 10.x.x.x, 172.16-31.x.x)
+    private boolean isValidPrivateIpv4(String ip) {
+        if (ip == null) return false;
+        String[] parts = ip.trim().split("\\.");
+        if (parts.length != 4) return false;
+        int[] o = new int[4];
+        try {
+            for (int i = 0; i < 4; i++) {
+                o[i] = Integer.parseInt(parts[i]);
+                if (o[i] < 0 || o[i] > 255) return false;
+            }
+        } catch (NumberFormatException e) {
+            return false;
+        }
+        if (o[0] == 10) return true;
+        if (o[0] == 192 && o[1] == 168) return true;
+        return o[0] == 172 && o[1] >= 16 && o[1] <= 31;
+    }
+
+    private boolean isValidMac(String mac) {
+        return mac != null && MAC_PATTERN.matcher(mac.trim()).matches();
+    }
+
+    private static String sha256Hex(byte[] data) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] digest = md.digest(data);
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) {
+            sb.append(String.format("%02X", b));
+        }
+        return sb.toString();
+    }
+
+    // Android Keystore AES-256-GCM para criptografar a client-key no hardware do celular
+    private SecretKey getOrCreateAesKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (ks.containsAlias(KEYSTORE_ALIAS)) {
+            KeyStore.SecretKeyEntry entry = (KeyStore.SecretKeyEntry) ks.getEntry(KEYSTORE_ALIAS, null);
+            return entry.getSecretKey();
+        }
+        KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(
+            KEYSTORE_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build();
+        kg.init(spec);
+        return kg.generateKey();
+    }
+
+    private void saveEncryptedClientKey(String plainKey) {
+        try {
+            if (plainKey == null || plainKey.isEmpty()) {
+                prefs.edit().remove("enc_client_key").remove("enc_iv").apply();
+                return;
+            }
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateAesKey());
+            byte[] iv = cipher.getIV();
+            byte[] cipherText = cipher.doFinal(plainKey.getBytes(StandardCharsets.UTF_8));
+            prefs.edit()
+                .putString("enc_client_key", Base64.encodeToString(cipherText, Base64.NO_WRAP))
+                .putString("enc_iv", Base64.encodeToString(iv, Base64.NO_WRAP))
+                .apply();
+        } catch (Exception ignored) {}
+    }
+
+    private String loadEncryptedClientKey() {
+        try {
+            String encB64 = prefs.getString("enc_client_key", null);
+            String ivB64 = prefs.getString("enc_iv", null);
+            if (encB64 == null || ivB64 == null) return "";
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            GCMParameterSpec spec = new GCMParameterSpec(128, Base64.decode(ivB64, Base64.NO_WRAP));
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateAesKey(), spec);
+            byte[] plain = cipher.doFinal(Base64.decode(encB64, Base64.NO_WRAP));
+            return new String(plain, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    // Certificate Pinning SHA-256 + TOFU restrito a certificado assinado pela CA da LG webOS
+    private void initPinnedOkHttp() {
+        try {
+            final X509TrustManager pinnedManager = new X509TrustManager() {
+                @Override
+                public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                    throw new CertificateException("Client certificates not supported");
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                    if (chain == null || chain.length == 0) {
+                        throw new CertificateException("Cadeia TLS vazia");
+                    }
+                    try {
+                        X509Certificate leaf = chain[0];
+                        leaf.checkValidity();
+                        String leafHash = sha256Hex(leaf.getEncoded());
+
+                        // Se já temos pin salvo, exige correspondência exata do SHA-256
+                        if (pinnedLeafSha256 != null && !pinnedLeafSha256.isEmpty()) {
+                            if (!pinnedLeafSha256.equalsIgnoreCase(leafHash)) {
+                                throw new CertificateException("Certificado da TV não bate com o Pin SHA-256 salvo!");
+                            }
+                            return;
+                        }
+
+                        // TOFU (após reset explícito): exige cadeia completa (>= 2) com CN=LGE TV SSG assinado pela LGE SSG Intermediate CA
+                        if (chain.length < 2) {
+                            throw new CertificateException("Cadeia TLS incompleta: ausente CA intermediária da LG");
+                        }
+                        String subjectDN = leaf.getSubjectX500Principal().getName();
+                        if (!subjectDN.contains("CN=LGE TV SSG")) {
+                            throw new CertificateException("Certificado não pertence a uma TV LG webOS");
+                        }
+                        X509Certificate issuer = chain[1];
+                        issuer.checkValidity();
+                        String issuerHash = sha256Hex(issuer.getEncoded());
+                        if (!LG_INTERMEDIATE_SHA256.equalsIgnoreCase(issuerHash)) {
+                            throw new CertificateException("CA intermediária da TV LG inválida");
+                        }
+                        leaf.verify(issuer.getPublicKey());
+                        pinnedLeafSha256 = leafHash;
+                        prefs.edit().putString("cert_pin_sha256", leafHash).apply();
+                    } catch (CertificateException ce) {
+                        throw ce;
+                    } catch (Exception e) {
+                        throw new CertificateException("Falha na verificação do certificado da TV", e);
+                    }
+                }
+
+                @Override
+                public X509Certificate[] getAcceptedIssuers() {
+                    return new X509Certificate[]{};
+                }
+            };
+
+            SSLContext sslContext = SSLContext.getInstance("TLSv1.2");
+            sslContext.init(null, new TrustManager[]{pinnedManager}, new SecureRandom());
+
+            okHttpClient = new OkHttpClient.Builder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .pingInterval(15, TimeUnit.SECONDS)
+                .sslSocketFactory(sslContext.getSocketFactory(), pinnedManager)
+                .hostnameVerifier((hostname, session) -> hostname != null && hostname.equals(currentIp) && isValidPrivateIpv4(hostname))
+                .build();
+        } catch (Exception e) {
+            okHttpClient = null; // Fail-closed: nunca faz fallback para cliente sem Pinning
+        }
+    }
+
+    private void emitToUi(final String type, final JSONObject data) {
+        runOnUiThread(() -> {
+            try {
+                JSONObject wrapper = new JSONObject();
+                wrapper.put("type", type);
+                wrapper.put("data", data);
+                String b64 = Base64.encodeToString(
+                    wrapper.toString().getBytes(StandardCharsets.UTF_8),
+                    Base64.NO_WRAP
+                );
+                String js = "window.onNativeEventB64 && window.onNativeEventB64('" + b64 + "');";
+                webView.evaluateJavascript(js, null);
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private void sendStatus(String status, String message) {
+        isConnected = "connected".equals(status);
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("status", status);
+            obj.put("message", message);
+            obj.put("ip", currentIp);
+            obj.put("port", currentPort);
+            obj.put("mac", currentMac);
+            obj.put("hasKey", currentClientKey != null && !currentClientKey.isEmpty());
+            emitToUi("status", obj);
+        } catch (Exception ignored) {}
+    }
+
+    private void pushConfigToUi() {
+        sendStatus("disconnected", "Pronto para conectar");
+    }
+
+    private synchronized void disconnectSockets() {
+        if (pointerWs != null) {
+            try { pointerWs.close(1000, "bye"); } catch (Exception ignored) {}
+            pointerWs = null;
+        }
+        if (mainWs != null) {
+            try { mainWs.close(1000, "bye"); } catch (Exception ignored) {}
+            mainWs = null;
+        }
+    }
+
+    private void connectTv(String ip, String key) {
+        disconnectSockets();
+        if (okHttpClient == null) {
+            sendStatus("error", "Falha ao inicializar TLS Pinning");
+            return;
+        }
+        if (!isValidPrivateIpv4(ip)) {
+            sendStatus("error", "IP inválido: use apenas IP local (192.168.x.x)");
+            return;
+        }
+        currentIp = ip.trim();
+        currentClientKey = key != null ? key.trim() : "";
+
+        String url = "wss://" + currentIp + ":" + currentPort;
+        sendStatus("connecting", "Conectando via WSS (Pin SHA-256)...");
+
+        Request request = new Request.Builder().url(url).build();
+        mainWs = okHttpClient.newWebSocket(request, new WebSocketListener() {
+            @Override
+            public void onOpen(WebSocket webSocket, Response response) {
+                sendStatus("pairing", "Autenticando na TV LG...");
+                sendRegisterPacket(webSocket);
+            }
+
+            @Override
+            public void onMessage(WebSocket webSocket, String text) {
+                handleSsapMessage(text);
+            }
+
+            @Override
+            public void onFailure(WebSocket webSocket, Throwable t, Response response) {
+                sendStatus("error", "Sem conexão (" + currentIp + ":" + currentPort + ")");
+            }
+
+            @Override
+            public void onClosed(WebSocket webSocket, int code, String reason) {
+                sendStatus("disconnected", "Desconectado");
+            }
+        });
+    }
+
+    // Manifesto SSAP enxuto: mínimo privilégio (apenas as 11 permissões necessárias)
+    private void sendRegisterPacket(WebSocket ws) {
+        try {
+            String[] perms = new String[]{
+                "CONTROL_AUDIO",
+                "CONTROL_INPUT_JOYSTICK",
+                "CONTROL_INPUT_MEDIA_PLAYBACK",
+                "CONTROL_INPUT_TEXT",
+                "CONTROL_INPUT_TV",
+                "CONTROL_MOUSE_AND_KEYBOARD",
+                "CONTROL_POWER",
+                "CONTROL_TV_SCREEN",
+                "LAUNCH",
+                "READ_CURRENT_CHANNEL",
+                "READ_INSTALLED_APPS"
+            };
+            JSONArray permArr = new JSONArray();
+            for (String p : perms) permArr.put(p);
+
+            JSONObject manifest = new JSONObject();
+            manifest.put("manifestVersion", 1);
+            manifest.put("appVersion", "1.1");
+            manifest.put("permissions", permArr);
+
+            JSONObject payload = new JSONObject();
+            payload.put("forcePairing", false);
+            payload.put("pairingType", "PROMPT");
+            payload.put("manifest", manifest);
+            if (currentClientKey != null && !currentClientKey.isEmpty()) {
+                payload.put("client-key", currentClientKey);
+            }
+
+            JSONObject pkt = new JSONObject();
+            pkt.put("id", "register_0");
+            pkt.put("type", "register");
+            pkt.put("payload", payload);
+
+            ws.send(pkt.toString());
+        } catch (Exception ignored) {}
+    }
+
+    private void handleSsapMessage(String raw) {
+        try {
+            JSONObject msg = new JSONObject(raw);
+            String type = msg.optString("type");
+            String id = msg.optString("id");
+            JSONObject payload = msg.optJSONObject("payload");
+
+            if ("registered".equals(type)) {
+                if (payload != null && payload.has("client-key")) {
+                    currentClientKey = payload.optString("client-key", "");
+                    saveEncryptedClientKey(currentClientKey);
+                }
+                sendStatus("connected", "Conectado (WSS Pin) · " + currentIp);
+                requestPointerSocket();
+                subscribeVolume();
+                requestInstalledApps();
+                return;
+            }
+
+            if ("register_0".equals(id) && "response".equals(type)) {
+                sendStatus("pairing", "Aceite o pareamento na tela da TV!");
+                return;
+            }
+
+            if ("vol_sub".equals(id) && payload != null) {
+                emitToUi("volume", payload);
+                return;
+            }
+
+            if ("apps_req".equals(id) && payload != null) {
+                emitToUi("apps", payload);
+                return;
+            }
+
+            if ("ptr_req".equals(id) && payload != null) {
+                String sockPath = payload.optString("socketPath", "");
+                if (!sockPath.isEmpty()) {
+                    openPointerSocket(sockPath);
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void requestPointerSocket() {
+        sendSsapInternal("ptr_req", "request", "ssap://com.webos.service.networkinput/getPointerInputSocket", new JSONObject());
+    }
+
+    private void subscribeVolume() {
+        sendSsapInternal("vol_sub", "subscribe", "ssap://audio/getVolume", new JSONObject());
+    }
+
+    private void requestInstalledApps() {
+        sendSsapInternal("apps_req", "request", "ssap://com.webos.applicationManager/listLaunchPoints", new JSONObject());
+    }
+
+    // Prevenção contra SSRF: garante que o socketPath de ponteiro aponta exclusivamente para wss://<currentIp>:3001/resources/...
+    private void openPointerSocket(String socketPath) {
+        try {
+            URI uri = URI.create(socketPath);
+            if (!"wss".equalsIgnoreCase(uri.getScheme())) return;
+            if (!currentIp.equals(uri.getHost())) return;
+            if (uri.getPort() != 3001) return;
+            if (uri.getPath() == null || !POINTER_PATH_PATTERN.matcher(uri.getPath()).matches()) return;
+
+            if (pointerWs != null) {
+                try { pointerWs.close(1000, "reopen"); } catch (Exception ignored) {}
+            }
+            Request req = new Request.Builder().url(socketPath).build();
+            pointerWs = okHttpClient.newWebSocket(req, new WebSocketListener() {});
+        } catch (Exception ignored) {}
+    }
+
+    private void sendSsapInternal(String customId, String type, String uri, JSONObject payload) {
+        if (mainWs == null) return;
+        try {
+            JSONObject pkt = new JSONObject();
+            pkt.put("id", customId != null ? customId : ("req_" + (reqId++)));
+            pkt.put("type", type);
+            pkt.put("uri", uri);
+            if (payload != null) pkt.put("payload", payload);
+            mainWs.send(pkt.toString());
+        } catch (Exception ignored) {}
+    }
+
+    private void vibrateTap() {
+        runOnUiThread(() -> {
+            if (webView != null) {
+                webView.performHapticFeedback(
+                    HapticFeedbackConstants.KEYBOARD_TAP,
+                    HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
+                );
+            }
+        });
+    }
+
+    private void sendWakeOnLan(String macStr) {
+        if (!isValidMac(macStr) || !isValidPrivateIpv4(currentIp)) return;
+        new Thread(() -> {
+            try {
+                String clean = macStr.replace(":", "").replace("-", "").trim();
+                byte[] macBytes = new byte[6];
+                for (int i = 0; i < 6; i++) {
+                    macBytes[i] = (byte) Integer.parseInt(clean.substring(i * 2, i * 2 + 2), 16);
+                }
+                byte[] magic = new byte[6 + 16 * 6];
+                for (int i = 0; i < 6; i++) magic[i] = (byte) 0xFF;
+                for (int i = 6; i < magic.length; i += 6) {
+                    System.arraycopy(macBytes, 0, magic, i, 6);
+                }
+                String[] octets = currentIp.split("\\.");
+                String subnetBroadcast = octets[0] + "." + octets[1] + "." + octets[2] + ".255";
+
+                DatagramSocket socket = new DatagramSocket();
+                socket.setBroadcast(true);
+                DatagramPacket packet = new DatagramPacket(magic, magic.length, InetAddress.getByName(subnetBroadcast), 9);
+                socket.send(packet);
+                socket.close();
+            } catch (Exception ignored) {}
+        }).start();
+    }
+
+    public class LgNativeBridge {
+
+        @JavascriptInterface
+        public void haptic() {
+            vibrateTap();
+        }
+
+        @JavascriptInterface
+        public void saveAndConnect(String ip, String port, String mac) {
+            vibrateTap();
+            if (!isValidPrivateIpv4(ip)) {
+                sendStatus("error", "Bloqueado: informe apenas IP privado (ex.: 192.168.1.100)");
+                return;
+            }
+            if (!isValidMac(mac)) {
+                sendStatus("error", "Formato de MAC inválido (use AA:BB:CC:DD:EE:FF)");
+                return;
+            }
+            currentIp = ip.trim();
+            currentMac = mac.trim().toUpperCase();
+            prefs.edit()
+                .putString("ip", currentIp)
+                .putString("mac", currentMac)
+                .apply();
+            connectTv(currentIp, currentClientKey);
+        }
+
+        @JavascriptInterface
+        public void reconnect() {
+            vibrateTap();
+            connectTv(currentIp, currentClientKey);
+        }
+
+        @JavascriptInterface
+        public void resetKeyAndPair() {
+            vibrateTap();
+            currentClientKey = "";
+            pinnedLeafSha256 = ""; // Permite re-pinar (TOFU) ao parear de novo
+            saveEncryptedClientKey("");
+            prefs.edit().remove("cert_pin_sha256").apply();
+            connectTv(currentIp, "");
+        }
+
+        @JavascriptInterface
+        public void wakeOnLan() {
+            vibrateTap();
+            sendWakeOnLan(currentMac);
+        }
+
+        // Prevenção contra injeção de quebras de linha no protocolo do socket de ponteiro
+        @JavascriptInterface
+        public void sendButton(String name) {
+            vibrateTap();
+            if (name == null || !BUTTON_PATTERN.matcher(name).matches()) return;
+            if (pointerWs != null) {
+                pointerWs.send("type:button\nname:" + name + "\n\n");
+            } else {
+                requestPointerSocket();
+            }
+        }
+
+        @JavascriptInterface
+        public void pointerMove(int dx, int dy) {
+            int safeDx = Math.max(-500, Math.min(500, dx));
+            int safeDy = Math.max(-500, Math.min(500, dy));
+            if (pointerWs != null) {
+                pointerWs.send("type:move\ndx:" + safeDx + "\ndy:" + safeDy + "\n\n");
+            }
+        }
+
+        @JavascriptInterface
+        public void pointerClick() {
+            vibrateTap();
+            if (pointerWs != null) {
+                pointerWs.send("type:click\n\n");
+            }
+        }
+
+        @JavascriptInterface
+        public void pointerScroll(int dy) {
+            vibrateTap();
+            int safeDy = Math.max(-50, Math.min(50, dy));
+            if (pointerWs != null) {
+                pointerWs.send("type:scroll\ndx:0\ndy:" + safeDy + "\n\n");
+            }
+        }
+
+        // Lista fechada (whitelist) de URIs SSAP + reconstrução estrita do payload por URI
+        @JavascriptInterface
+        public void ssap(String uri, String jsonPayload) {
+            vibrateTap();
+            if (uri == null || !ALLOWED_SSAP_URIS.contains(uri)) return;
+            try {
+                JSONObject raw = (jsonPayload == null || jsonPayload.isEmpty())
+                    ? new JSONObject()
+                    : new JSONObject(jsonPayload);
+                JSONObject clean = new JSONObject();
+
+                switch (uri) {
+                    case "ssap://system.launcher/launch":
+                        String appId = raw.optString("id", "").trim();
+                        if (!APP_ID_PATTERN.matcher(appId).matches()) return;
+                        clean.put("id", appId); // Descarta params / contentId / URLs
+                        break;
+                    case "ssap://tv/switchInput":
+                        String inputId = raw.optString("inputId", "").trim();
+                        if (!HDMI_PATTERN.matcher(inputId).matches()) return;
+                        clean.put("inputId", inputId);
+                        break;
+                    case "ssap://audio/setMute":
+                        clean.put("mute", raw.optBoolean("mute", false));
+                        break;
+                    case "ssap://com.webos.service.tvpower/power/turnOffScreen":
+                    case "ssap://com.webos.service.tvpower/power/turnOnScreen":
+                        clean.put("standbyMode", "active");
+                        break;
+                    case "ssap://ime/deleteCharacters":
+                        clean.put("count", 1);
+                        break;
+                    case "ssap://ime/insertText":
+                        String txt = raw.optString("text", "");
+                        if (txt.isEmpty() || txt.length() > 200) return;
+                        clean.put("text", txt);
+                        clean.put("replace", 0);
+                        break;
+                    default:
+                        // Todos os outros comandos (volumeUp/Down, turnOff, play/pause, etc.) vão com payload vazio {}
+                        break;
+                }
+                sendSsapInternal(null, "request", uri, clean);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        disconnectSockets();
+        super.onDestroy();
+    }
+}

@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>Controle TV LG</title>
+<style>
+  :root {
+    --bg: #0B0D12;
+    --panel: #141822;
+    --card: #1A1F2C;
+    --border: #262D3F;
+    --accent: #3B82F6;
+    --danger: #EF4444;
+    --success: #22C55E;
+    --warn: #F59E0B;
+    --text: #F3F4F6;
+    --muted: #9CA3AF;
+  }
+  * {
+    box-sizing: border-box;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    overflow: hidden;
+  }
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 16px;
+    background: #11141C;
+    border-bottom: 1px solid #1E2330;
+  }
+  .status-box {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+  }
+  .dot {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: var(--danger);
+    box-shadow: 0 0 8px currentColor;
+  }
+  .title { font-size: 15px; font-weight: 700; }
+  .subtitle { font-size: 12px; color: var(--muted); }
+  .vol-badge {
+    background: #1E2330;
+    padding: 5px 11px;
+    border-radius: 12px;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .content {
+    flex: 1;
+    overflow-y: auto;
+    padding: 14px 16px;
+  }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+  .row {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .btn {
+    flex: 1;
+    background: var(--card);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 12px 8px;
+    border-radius: 13px;
+    font-size: 13px;
+    font-weight: 700;
+    text-align: center;
+    active: transform: scale(0.96);
+  }
+  .btn:active {
+    background: #273045;
+    transform: scale(0.97);
+  }
+  .btn-power-off {
+    background: #3B1219;
+    border-color: #7F1D1D;
+    color: #FCA5A5;
+  }
+  .btn-power-on {
+    background: #112E21;
+    border-color: #166534;
+    color: #86EFAC;
+  }
+  .dpad-wrap {
+    display: flex;
+    justify-content: center;
+    margin: 10px 0 16px;
+  }
+  .dpad {
+    width: 226px;
+    height: 226px;
+    border-radius: 50%;
+    background: var(--panel);
+    border: 2px solid var(--border);
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .dpad-btn {
+    position: absolute;
+    width: 64px;
+    height: 60px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 22px;
+    color: var(--text);
+    border-radius: 16px;
+  }
+  .dpad-btn:active { background: #262F45; }
+  .dpad-up { top: 6px; left: 81px; }
+  .dpad-down { bottom: 6px; left: 81px; }
+  .dpad-left { left: 6px; top: 83px; }
+  .dpad-right { right: 6px; top: 83px; }
+  .dpad-ok {
+    width: 78px;
+    height: 78px;
+    border-radius: 50%;
+    background: #232B3E;
+    border: 2px solid var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 18px;
+    font-weight: 800;
+  }
+  .dpad-ok:active { background: var(--accent); }
+  .rockers {
+    display: flex;
+    gap: 12px;
+    align-items: stretch;
+    margin-bottom: 14px;
+  }
+  .rocker {
+    width: 84px;
+    background: #161B26;
+    border: 1px solid var(--border);
+    border-radius: 22px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    align-items: center;
+    padding: 6px 0;
+  }
+  .rocker-btn {
+    width: 100%;
+    height: 54px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 22px;
+    font-weight: 700;
+  }
+  .rocker-btn:active { background: #252E42; border-radius: 18px; }
+  .rocker-label {
+    font-size: 11px;
+    font-weight: 800;
+    color: var(--muted);
+    letter-spacing: 1px;
+  }
+  .center-col {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .color-row {
+    display: flex;
+    justify-content: space-around;
+    margin-top: 8px;
+  }
+  .color-pill {
+    width: 54px;
+    height: 16px;
+    border-radius: 8px;
+  }
+  .section-label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    color: var(--muted);
+    letter-spacing: 0.7px;
+    margin: 10px 0 8px;
+  }
+  .touchpad-wrap {
+    display: flex;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .touchpad {
+    flex: 1;
+    height: 200px;
+    background: var(--panel);
+    border: 1.5px solid #2A3347;
+    border-radius: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #6B7280;
+    font-size: 13px;
+    touch-action: none;
+  }
+  .scroll-bar {
+    width: 56px;
+    height: 200px;
+    background: var(--panel);
+    border: 1px solid #2A3347;
+    border-radius: 18px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    align-items: center;
+    padding: 10px 0;
+  }
+  .input-group {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  input[type="text"] {
+    flex: 1;
+    background: #161B26;
+    border: 1px solid #283044;
+    color: var(--text);
+    padding: 12px 14px;
+    border-radius: 12px;
+    font-size: 14px;
+    outline: none;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .app-card {
+    background: #161B26;
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--accent);
+    padding: 15px 12px;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 700;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .app-card:active { background: #232B3E; }
+  .tabbar {
+    display: flex;
+    background: #11141C;
+    border-top: 1px solid #1E2330;
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  .tab-btn {
+    flex: 1;
+    padding: 10px 4px;
+    text-align: center;
+    border-radius: 10px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--muted);
+  }
+  .tab-btn.active {
+    background: #1F2937;
+    color: var(--text);
+  }
+</style>
+</head>
+<body>
+
+  <!-- Header -->
+  <div class="header">
+    <div class="status-box" onclick="nativeCall('reconnect')">
+      <div id="statusDot" class="dot"></div>
+      <div>
+        <div id="headerTitle" class="title">LG webOS</div>
+        <div id="headerSub" class="subtitle">Conectando...</div>
+      </div>
+    </div>
+    <div id="volBadge" class="vol-badge">🔊 --</div>
+  </div>
+
+  <!-- Body -->
+  <div class="content">
+    <!-- ABA 1: CONTROLE -->
+    <div id="tab-remote" class="tab-pane active">
+      <div class="row">
+        <div class="btn btn-power-on" onclick="nativeCall('wakeOnLan')">⚡ Ligar (WoL)</div>
+        <div class="btn btn-power-off" onclick="ssap('ssap://system/turnOff')">⏻ Desligar</div>
+        <div class="btn" onclick="toggleScreen()">🌙 Tela Off</div>
+      </div>
+
+      <div class="dpad-wrap">
+        <div class="dpad">
+          <div class="dpad-btn dpad-up" onclick="btn('UP')">▲</div>
+          <div class="dpad-btn dpad-left" onclick="btn('LEFT')">◀</div>
+          <div class="dpad-ok" onclick="btn('ENTER')">OK</div>
+          <div class="dpad-btn dpad-right" onclick="btn('RIGHT')">▶</div>
+          <div class="dpad-btn dpad-down" onclick="btn('DOWN')">▼</div>
+        </div>
+      </div>
+
+      <div class="row">
+        <div class="btn" onclick="btn('BACK')">↩ Voltar</div>
+        <div class="btn" style="border-color:#3B82F6" onclick="btn('HOME')">⌂ Home</div>
+        <div class="btn" onclick="btn('MENU')">⚙ Menu</div>
+        <div class="btn" onclick="btn('EXIT')">✕ Sair</div>
+      </div>
+
+      <div class="rockers">
+        <div class="rocker">
+          <div class="rocker-btn" onclick="ssap('ssap://audio/volumeUp')">＋</div>
+          <div class="rocker-label">VOL</div>
+          <div class="rocker-btn" onclick="ssap('ssap://audio/volumeDown')">－</div>
+        </div>
+
+        <div class="center-col">
+          <div id="muteBtn" class="btn" onclick="toggleMute()">🔇 Mudo</div>
+          <div class="btn" onclick="btn('INFO')">ℹ️ Info</div>
+          <div class="btn" onclick="SwitchTab('apps')">🔌 HDMI / Apps</div>
+        </div>
+
+        <div class="rocker">
+          <div class="rocker-btn" onclick="ssap('ssap://tv/channelUp')">▲</div>
+          <div class="rocker-label">CH</div>
+          <div class="rocker-btn" onclick="ssap('ssap://tv/channelDown')">▼</div>
+        </div>
+      </div>
+
+      <div class="row">
+        <div class="btn" onclick="ssap('ssap://media.controls/rewind')">⏪</div>
+        <div class="btn" onclick="ssap('ssap://media.controls/play')">▶</div>
+        <div class="btn" onclick="ssap('ssap://media.controls/pause')">⏸</div>
+        <div class="btn" onclick="ssap('ssap://media.controls/stop')">⏹</div>
+        <div class="btn" onclick="ssap('ssap://media.controls/fastForward')">⏩</div>
+      </div>
+
+      <div class="color-row">
+        <div class="color-pill" style="background:#EF4444" onclick="btn('RED')"></div>
+        <div class="color-pill" style="background:#22C55E" onclick="btn('GREEN')"></div>
+        <div class="color-pill" style="background:#EAB308" onclick="btn('YELLOW')"></div>
+        <div class="color-pill" style="background:#3B82F6" onclick="btn('BLUE')"></div>
+      </div>
+    </div>
+
+    <!-- ABA 2: TOUCHPAD E TECLADO -->
+    <div id="tab-touch" class="tab-pane">
+      <div class="section-label">Touchpad Magic Remote (arraste e toque)</div>
+      <div class="touchpad-wrap">
+        <div id="touchArea" class="touchpad">Arraste o dedo · Toque = Clique</div>
+        <div class="scroll-bar">
+          <div class="rocker-btn" onclick="scrollPtr(3)">▲</div>
+          <div class="rocker-label">SCRL</div>
+          <div class="rocker-btn" onclick="scrollPtr(-3)">▼</div>
+        </div>
+      </div>
+
+      <div class="section-label">Digitar Texto na Busca da TV</div>
+      <div class="input-group">
+        <input id="tvTextInput" type="text" placeholder="Digite para buscar na TV..." />
+        <div class="btn" style="flex:0 0 85px;background:#2563EB" onclick="sendTextToTv()">Enviar</div>
+      </div>
+      <div class="row">
+        <div class="btn" onclick="ssap('ssap://ime/deleteCharacters', {count:1})">⌫ Apagar</div>
+        <div class="btn" onclick="ssap('ssap://ime/sendEnterKey')">↵ Enter</div>
+      </div>
+
+      <div class="section-label">Teclado Numérico</div>
+      <div class="grid-3">
+        <div class="btn" onclick="btn('1')">1</div>
+        <div class="btn" onclick="btn('2')">2</div>
+        <div class="btn" onclick="btn('3')">3</div>
+        <div class="btn" onclick="btn('4')">4</div>
+        <div class="btn" onclick="btn('5')">5</div>
+        <div class="btn" onclick="btn('6')">6</div>
+        <div class="btn" onclick="btn('7')">7</div>
+        <div class="btn" onclick="btn('8')">8</div>
+        <div class="btn" onclick="btn('9')">9</div>
+        <div class="btn" onclick="btn('DASH')">-</div>
+        <div class="btn" onclick="btn('0')">0</div>
+        <div class="btn" onclick="btn('ENTER')">OK</div>
+      </div>
+    </div>
+
+    <!-- ABA 3: APPS E HDMI -->
+    <div id="tab-apps" class="tab-pane">
+      <div class="section-label">Streaming Rápido</div>
+      <div class="grid-2">
+        <div class="app-card" style="border-left-color:#E52D27" onclick="launchApp('youtube.leanback.v4')">YouTube</div>
+        <div class="app-card" style="border-left-color:#B81D24" onclick="launchApp('netflix')">Netflix</div>
+        <div class="app-card" style="border-left-color:#00A8E1" onclick="launchApp('amazon')">Prime Video</div>
+        <div class="app-card" style="border-left-color:#113CCF" onclick="launchApp('com.disney.disneyplus-prod')">Disney+</div>
+        <div class="app-card" style="border-left-color:#5822B4" onclick="launchApp('com.hbo.hbomax')">Max</div>
+        <div class="app-card" style="border-left-color:#FB0234" onclick="launchApp('globoplay')">Globoplay</div>
+        <div class="app-card" style="border-left-color:#1DB954" onclick="launchApp('spotify-beehive')">Spotify</div>
+        <div class="app-card" style="border-left-color:#2B5B84" onclick="launchApp('com.webos.app.browser')">Navegador</div>
+      </div>
+
+      <div class="section-label">Entradas HDMI</div>
+      <div class="row">
+        <div class="btn" onclick="switchHdmi('HDMI_1')">HDMI 1</div>
+        <div class="btn" onclick="switchHdmi('HDMI_2')">HDMI 2</div>
+        <div class="btn" onclick="switchHdmi('HDMI_3')">HDMI 3</div>
+        <div class="btn" onclick="switchHdmi('HDMI_4')">HDMI 4</div>
+      </div>
+
+      <div class="section-label">Apps Instalados na TV</div>
+      <div id="dynamicApps" class="grid-2"></div>
+    </div>
+
+    <!-- ABA 4: CONFIGURAÇÃO -->
+    <div id="tab-config" class="tab-pane">
+      <div class="section-label">Conexão Wi-Fi com a TV LG</div>
+      <div class="section-label">IP da TV</div>
+      <div class="input-group">
+        <input id="cfgIp" type="text" value="192.168.1.100" />
+      </div>
+      <div class="section-label">Porta WebSocket (Fixada em 3001 WSS TLS + Pin SHA-256)</div>
+      <div class="input-group">
+        <input id="cfgPort" type="text" value="3001" readonly style="color:#9CA3AF" />
+      </div>
+      <div class="section-label">MAC da TV (Wake-on-LAN)</div>
+      <div class="input-group">
+        <input id="cfgMac" type="text" value="AA:BB:CC:DD:EE:FF" />
+      </div>
+      <div class="row" style="margin-top:14px">
+        <div class="btn" style="background:#2563EB" onclick="saveConfig()">Salvar e Conectar</div>
+      </div>
+      <div class="row" style="margin-top:16px">
+        <div class="btn btn-power-off" onclick="nativeCall('resetKeyAndPair')">Limpar Chave e Re-parear na TV</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Tabbar -->
+  <div class="tabbar">
+    <div id="tbtn-remote" class="tab-btn active" onclick="SwitchTab('remote')">🎛 Controle</div>
+    <div id="tbtn-touch" class="tab-btn" onclick="SwitchTab('touch')">🖱 Touch/Teclado</div>
+    <div id="tbtn-apps" class="tab-btn" onclick="SwitchTab('apps')">📺 Apps/HDMI</div>
+    <div id="tbtn-config" class="tab-btn" onclick="SwitchTab('config')">⚙️ TV</div>
+  </div>
+
+<script>
+  let isMuted = false;
+  let isScreenOff = false;
+
+  function SwitchTab(name) {
+    if (window.LgNative) window.LgNative.haptic();
+    document.querySelectorAll('.tab-pane').forEach(el => el.classList.remove('active'));
+    document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
+    document.getElementById('tab-' + name).classList.add('active');
+    document.getElementById('tbtn-' + name).classList.add('active');
+  }
+
+  function nativeCall(fn) {
+    if (window.LgNative && window.LgNative[fn]) {
+      window.LgNative[fn]();
+    }
+  }
+
+  function btn(name) {
+    if (window.LgNative) window.LgNative.sendButton(name);
+  }
+
+  function ssap(uri, payloadObj) {
+    if (window.LgNative) {
+      window.LgNative.ssap(uri, payloadObj ? JSON.stringify(payloadObj) : "{}");
+    }
+  }
+
+  function toggleMute() {
+    isMuted = !isMuted;
+    ssap('ssap://audio/setMute', { mute: isMuted });
+  }
+
+  function toggleScreen() {
+    isScreenOff = !isScreenOff;
+    const uri = isScreenOff
+      ? 'ssap://com.webos.service.tvpower/power/turnOffScreen'
+      : 'ssap://com.webos.service.tvpower/power/turnOnScreen';
+    ssap(uri, { standbyMode: 'active' });
+  }
+
+  function launchApp(id) {
+    ssap('ssap://system.launcher/launch', { id: id });
+  }
+
+  function switchHdmi(id) {
+    ssap('ssap://tv/switchInput', { inputId: id });
+  }
+
+  function sendTextToTv() {
+    const inp = document.getElementById('tvTextInput');
+    if (!inp.value) return;
+    ssap('ssap://ime/insertText', { text: inp.value, replace: 0 });
+    inp.value = '';
+  }
+
+  function scrollPtr(dy) {
+    if (window.LgNative) window.LgNative.pointerScroll(dy);
+  }
+
+  function saveConfig() {
+    const ip = document.getElementById('cfgIp').value;
+    const port = document.getElementById('cfgPort').value;
+    const mac = document.getElementById('cfgMac').value;
+    if (window.LgNative) window.LgNative.saveAndConnect(ip, port, mac);
+  }
+
+  // Touchpad gestures
+  const touchArea = document.getElementById('touchArea');
+  let lastX = 0, lastY = 0, moved = false;
+  touchArea.addEventListener('touchstart', (e) => {
+    const t = e.touches[0];
+    lastX = t.clientX;
+    lastY = t.clientY;
+    moved = false;
+  }, { passive: true });
+
+  touchArea.addEventListener('touchmove', (e) => {
+    const t = e.touches[0];
+    const dx = Math.round((t.clientX - lastX) * 1.7);
+    const dy = Math.round((t.clientY - lastY) * 1.7);
+    if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+      moved = true;
+      if (window.LgNative) window.LgNative.pointerMove(dx, dy);
+      lastX = t.clientX;
+      lastY = t.clientY;
+    }
+  }, { passive: true });
+
+  touchArea.addEventListener('touchend', () => {
+    if (!moved && window.LgNative) {
+      window.LgNative.pointerClick();
+    }
+  });
+
+  window.onNativeEventB64 = function(b64) {
+    try {
+      const bin = atob(b64);
+      const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
+      const jsonStr = new TextDecoder('utf-8').decode(bytes);
+      window.onNativeEvent(JSON.parse(jsonStr));
+    } catch (_e) {}
+  };
+
+  window.onNativeEvent = function(evt) {
+    if (!evt) return;
+    if (evt.type === 'status' && evt.data) {
+      const d = evt.data;
+      document.getElementById('headerTitle').textContent = 'LG webOS · ' + (d.ip || '');
+      document.getElementById('headerSub').textContent = d.message || '';
+      const dot = document.getElementById('statusDot');
+      dot.style.background = d.status === 'connected' ? '#22C55E' : (d.status === 'pairing' || d.status === 'connecting') ? '#F59E0B' : '#EF4444';
+      if (d.ip) document.getElementById('cfgIp').value = d.ip;
+      if (d.port) document.getElementById('cfgPort').value = d.port;
+      if (d.mac) document.getElementById('cfgMac').value = d.mac;
+    }
+    if (evt.type === 'volume' && evt.data) {
+      const v = evt.data;
+      if (typeof v.muted === 'boolean') isMuted = v.muted;
+      const badge = document.getElementById('volBadge');
+      badge.textContent = isMuted ? '🔇 Mudo' : ('🔊 ' + (v.volume ?? '--'));
+    }
+    if (evt.type === 'apps' && evt.data && Array.isArray(evt.data.launchPoints)) {
+      const box = document.getElementById('dynamicApps');
+      box.innerHTML = '';
+      evt.data.launchPoints
+        .sort((a, b) => (a.title || '').localeCompare(b.title || ''))
+        .forEach(lp => {
+          const div = document.createElement('div');
+          div.className = 'app-card';
+          div.style.borderLeftColor = '#4B5563';
+          div.textContent = lp.title || lp.id;
+          div.onclick = () => launchApp(lp.id);
+          box.appendChild(div);
+        });
+    }
+  };
+</script>
+</body>
+</html>

@@ -1,0 +1,47 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.paulolima.lgtvremote'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.paulolima.lgtvremote"
+        minSdk 24
+        targetSdk 34
+        versionCode 3
+        versionName "1.2.0-masvs"
+    }
+
+    signingConfigs {
+        releasePrivate {
+            def jksPath = System.getenv("LGTV_JKS_PATH")
+            if (jksPath != null && !jksPath.isEmpty()) {
+                storeFile file(jksPath)
+                storePassword System.getenv("LGTV_JKS_PASS")
+                keyAlias System.getenv("LGTV_JKS_ALIAS")
+                keyPassword System.getenv("LGTV_JKS_PASS")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            def jksPath = System.getenv("LGTV_JKS_PATH")
+            signingConfig (jksPath != null && !jksPath.isEmpty() ? signingConfigs.releasePrivate : signingConfigs.debug)
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+}
