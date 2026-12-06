@@ -4,6 +4,10 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.http.SslCertificate;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.os.Handler;
@@ -35,7 +39,9 @@ import java.security.SecureRandom;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
@@ -59,8 +65,10 @@ public class MainActivity extends Activity {
     private static final String ASSET_URL = "file:///android_asset/index.html";
     private static final String KEYSTORE_ALIAS = "lgtv_client_key_aes";
 
-    // No default pin: the TV certificate is pinned on first pairing (TOFU), after checking
-    // CN=LGE TV SSG and the LG intermediate CA below.
+    // No default pin: the TV certificate is pinned when the first pairing completes (TOFU), after
+    // checking CN=LGE TV SSG and the LG intermediate CA below. Note: LG ships the same certificate
+    // on many webOS models, so this blocks random certificates but cannot prove WHICH TV answered.
+    // The real proof of the TV is the pairing prompt on its screen.
     private static final String DEFAULT_LEAF_SHA256 = "";
     private static final String LG_INTERMEDIATE_SHA256 = "E2BD6464D3F51C1B95B7697D9D6773C33D9412EBA0299C568C34937D3FE68AA0";
 
@@ -107,6 +115,16 @@ public class MainActivity extends Activity {
     private String currentClientKey = "";
     private String pinnedLeafSha256 = DEFAULT_LEAF_SHA256;
     private int reqId = 1;
+    private int connGen = 0;                 // only callbacks of the current connection are handled
+    private String pendingPinSha256 = "";    // leaf seen during TOFU; saved only after pairing completes
+    private String pendingButton = null;     // button pressed while the pointer socket was opening
+    private final Map<String, String> pendingReqs = new HashMap<>(); // request id -> ssap uri
+    private final Runnable registerTimeout = () -> {
+        if (mainWs != null && !isConnected) {
+            sendStatus("error", "A TV não confirmou o pareamento em 60 s. Tente de novo.");
+            disconnectSockets();
+        }
+    };
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -224,8 +242,9 @@ public class MainActivity extends Activity {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);
         if (ks.containsAlias(KEYSTORE_ALIAS)) {
-            KeyStore.SecretKeyEntry entry = (KeyStore.SecretKeyEntry) ks.getEntry(KEYSTORE_ALIAS, null);
-            return entry.getSecretKey();
+            KeyStore.Entry entry = ks.getEntry(KEYSTORE_ALIAS, null);
+            if (entry instanceof KeyStore.SecretKeyEntry) return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+            ks.deleteEntry(KEYSTORE_ALIAS); // unusable entry: start over with a new key
         }
         KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
         KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(
@@ -240,21 +259,38 @@ public class MainActivity extends Activity {
         return kg.generateKey();
     }
 
-    private void saveEncryptedClientKey(String plainKey) {
+    /** Deletes the stored client-key and the Keystore key (used when either is unreadable). */
+    private void resetKeyStorage() {
+        prefs.edit().remove("enc_client_key").remove("enc_iv").apply();
         try {
-            if (plainKey == null || plainKey.isEmpty()) {
-                prefs.edit().remove("enc_client_key").remove("enc_iv").apply();
-                return;
-            }
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateAesKey());
-            byte[] iv = cipher.getIV();
-            byte[] cipherText = cipher.doFinal(plainKey.getBytes(StandardCharsets.UTF_8));
-            prefs.edit()
-                .putString("enc_client_key", Base64.encodeToString(cipherText, Base64.NO_WRAP))
-                .putString("enc_iv", Base64.encodeToString(iv, Base64.NO_WRAP))
-                .apply();
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(KEYSTORE_ALIAS)) ks.deleteEntry(KEYSTORE_ALIAS);
         } catch (Exception ignored) {}
+    }
+
+    /** Returns false if the key could not be saved (the TV will ask to pair again next time). */
+    private boolean saveEncryptedClientKey(String plainKey) {
+        if (plainKey == null || plainKey.isEmpty()) {
+            prefs.edit().remove("enc_client_key").remove("enc_iv").apply();
+            return true;
+        }
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.ENCRYPT_MODE, getOrCreateAesKey()); // Keystore picks a fresh random IV
+                byte[] iv = cipher.getIV();
+                byte[] cipherText = cipher.doFinal(plainKey.getBytes(StandardCharsets.UTF_8));
+                prefs.edit()
+                    .putString("enc_client_key", Base64.encodeToString(cipherText, Base64.NO_WRAP))
+                    .putString("enc_iv", Base64.encodeToString(iv, Base64.NO_WRAP))
+                    .apply();
+                return true;
+            } catch (Exception e) {
+                resetKeyStorage(); // broken or invalidated key: retry once with a new one
+            }
+        }
+        return false;
     }
 
     private String loadEncryptedClientKey() {
@@ -268,6 +304,7 @@ public class MainActivity extends Activity {
             byte[] plain = cipher.doFinal(Base64.decode(encB64, Base64.NO_WRAP));
             return new String(plain, StandardCharsets.UTF_8);
         } catch (Exception e) {
+            resetKeyStorage(); // unreadable: drop it so the next pairing saves a clean copy
             return "";
         }
     }
@@ -303,8 +340,8 @@ public class MainActivity extends Activity {
                         if (chain.length < 2) {
                             throw new CertificateException("Cadeia TLS incompleta: ausente CA intermediária da LG");
                         }
-                        String subjectDN = leaf.getSubjectX500Principal().getName();
-                        if (!subjectDN.contains("CN=LGE TV SSG")) {
+                        String cn = new SslCertificate(leaf).getIssuedTo().getCName();
+                        if (!"LGE TV SSG".equals(cn)) {
                             throw new CertificateException("Certificado não pertence a uma TV LG webOS");
                         }
                         X509Certificate issuer = chain[1];
@@ -314,8 +351,7 @@ public class MainActivity extends Activity {
                             throw new CertificateException("CA intermediária da TV LG inválida");
                         }
                         leaf.verify(issuer.getPublicKey());
-                        pinnedLeafSha256 = leafHash;
-                        prefs.edit().putString("cert_pin_sha256", leafHash).apply();
+                        pendingPinSha256 = leafHash; // saved only when the TV completes pairing
                     } catch (CertificateException ce) {
                         throw ce;
                     } catch (Exception e) {
@@ -379,6 +415,11 @@ public class MainActivity extends Activity {
     }
 
     private synchronized void disconnectSockets() {
+        connGen++;
+        bgHandler.removeCallbacks(registerTimeout);
+        pendingReqs.clear();
+        pendingButton = null;
+        pendingPinSha256 = "";
         if (pointerWs != null) {
             try { pointerWs.close(1000, "bye"); } catch (Exception ignored) {}
             pointerWs = null;
@@ -405,26 +446,35 @@ public class MainActivity extends Activity {
         String url = "wss://" + currentIp + ":" + currentPort;
         sendStatus("connecting", "Conectando via WSS (Pin SHA-256)...");
 
+        final int gen = connGen;
         Request request = new Request.Builder().url(url).build();
         mainWs = okHttpClient.newWebSocket(request, new WebSocketListener() {
             @Override
             public void onOpen(WebSocket webSocket, Response response) {
+                if (gen != connGen) { webSocket.close(1000, "stale"); return; }
                 sendStatus("pairing", "Autenticando na TV LG...");
+                bgHandler.removeCallbacks(registerTimeout);
+                bgHandler.postDelayed(registerTimeout, 60_000L);
                 sendRegisterPacket(webSocket);
             }
 
             @Override
             public void onMessage(WebSocket webSocket, String text) {
-                handleSsapMessage(text);
+                if (gen != connGen) return;
+                handleSsapMessage(webSocket, text);
             }
 
             @Override
             public void onFailure(WebSocket webSocket, Throwable t, Response response) {
-                sendStatus("error", "Sem conexão (" + currentIp + ":" + currentPort + ")");
+                if (gen != connGen) return;
+                bgHandler.removeCallbacks(registerTimeout);
+                sendStatus("error", "Sem conexão (" + currentIp + ":" + currentPort + ")" + describeFailure(t));
             }
 
             @Override
             public void onClosed(WebSocket webSocket, int code, String reason) {
+                if (gen != connGen) return;
+                bgHandler.removeCallbacks(registerTimeout);
                 sendStatus("disconnected", "Desconectado");
             }
         });
@@ -471,19 +521,48 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
-    private void handleSsapMessage(String raw) {
+    /** Short reason for a failed connection (certificate problems are named as such). */
+    private static String describeFailure(Throwable t) {
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            if (c instanceof CertificateException) return ": certificado recusado (" + c.getMessage() + ")";
+        }
+        String m = t != null ? t.getMessage() : null;
+        return m == null ? "" : ": " + (m.length() > 120 ? m.substring(0, 120) : m);
+    }
+
+    private void handleSsapMessage(WebSocket ws, String raw) {
         try {
             JSONObject msg = new JSONObject(raw);
             String type = msg.optString("type");
             String id = msg.optString("id");
             JSONObject payload = msg.optJSONObject("payload");
 
-            if ("registered".equals(type)) {
-                if (payload != null && payload.has("client-key")) {
-                    currentClientKey = payload.optString("client-key", "");
-                    saveEncryptedClientKey(currentClientKey);
+            if ("register_0".equals(id) && "error".equals(type)) {
+                // Pairing refused on the TV, or the saved key was revoked: forget it and say why
+                currentClientKey = "";
+                saveEncryptedClientKey("");
+                String err = msg.optString("error", "pareamento recusado");
+                disconnectSockets();
+                sendStatus("error", "A TV recusou o pareamento: " + err);
+                return;
+            }
+
+            if ("registered".equals(type) && "register_0".equals(id)) {
+                String key = payload != null ? payload.optString("client-key", "") : "";
+                if (key.isEmpty()) {
+                    disconnectSockets();
+                    sendStatus("error", "A TV respondeu sem client-key. Tente parear de novo.");
+                    return;
                 }
-                sendStatus("connected", "Conectado (WSS Pin) · " + currentIp);
+                bgHandler.removeCallbacks(registerTimeout);
+                if (!pendingPinSha256.isEmpty()) {
+                    pinnedLeafSha256 = pendingPinSha256;
+                    prefs.edit().putString("cert_pin_sha256", pendingPinSha256).apply();
+                    pendingPinSha256 = "";
+                }
+                currentClientKey = key;
+                boolean saved = saveEncryptedClientKey(currentClientKey);
+                sendStatus("connected", "Conectado (WSS Pin) · " + currentIp + (saved ? "" : " · chave não salva: a TV vai pedir pareamento de novo"));
                 requestPointerSocket();
                 subscribeVolume();
                 requestInstalledApps();
@@ -492,6 +571,19 @@ public class MainActivity extends Activity {
 
             if ("register_0".equals(id) && "response".equals(type)) {
                 sendStatus("pairing", "Aceite o pareamento na tela da TV!");
+                return;
+            }
+
+            if (pendingReqs.containsKey(id)) {
+                String uri = pendingReqs.remove(id);
+                if ("error".equals(type)) {
+                    sendStatus(isConnected ? "connected" : "error", "A TV recusou o comando (" + uri.replace("ssap://", "") + "): " + msg.optString("error", "erro"));
+                }
+                return;
+            }
+
+            if (("ptr_req".equals(id) || "apps_req".equals(id) || "vol_sub".equals(id)) && "error".equals(type)) {
+                sendStatus(isConnected ? "connected" : "error", "A TV recusou " + id + ": " + msg.optString("error", "erro"));
                 return;
             }
 
@@ -538,8 +630,27 @@ public class MainActivity extends Activity {
             if (pointerWs != null) {
                 try { pointerWs.close(1000, "reopen"); } catch (Exception ignored) {}
             }
+            final int gen = connGen;
             Request req = new Request.Builder().url(socketPath).build();
-            pointerWs = okHttpClient.newWebSocket(req, new WebSocketListener() {});
+            pointerWs = okHttpClient.newWebSocket(req, new WebSocketListener() {
+                @Override
+                public void onOpen(WebSocket webSocket, Response response) {
+                    if (gen != connGen) { webSocket.close(1000, "stale"); return; }
+                    String b = pendingButton;
+                    pendingButton = null;
+                    if (b != null) webSocket.send("type:button\nname:" + b + "\n\n");
+                }
+
+                @Override
+                public void onFailure(WebSocket webSocket, Throwable t, Response response) {
+                    if (webSocket == pointerWs) pointerWs = null;
+                }
+
+                @Override
+                public void onClosed(WebSocket webSocket, int code, String reason) {
+                    if (webSocket == pointerWs) pointerWs = null;
+                }
+            });
         } catch (Exception ignored) {}
     }
 
@@ -547,7 +658,12 @@ public class MainActivity extends Activity {
         if (mainWs == null) return;
         try {
             JSONObject pkt = new JSONObject();
-            pkt.put("id", customId != null ? customId : ("req_" + (reqId++)));
+            String id = customId != null ? customId : ("req_" + (reqId++));
+            if (customId == null) {
+                if (pendingReqs.size() > 100) pendingReqs.clear();
+                pendingReqs.put(id, uri);
+            }
+            pkt.put("id", id);
             pkt.put("type", type);
             pkt.put("uri", uri);
             if (payload != null) pkt.put("payload", payload);
@@ -581,15 +697,36 @@ public class MainActivity extends Activity {
                     System.arraycopy(macBytes, 0, magic, i, 6);
                 }
                 String[] octets = currentIp.split("\\.");
-                String subnetBroadcast = octets[0] + "." + octets[1] + "." + octets[2] + ".255";
+                String[] targets = { "255.255.255.255", octets[0] + "." + octets[1] + "." + octets[2] + ".255" };
 
                 DatagramSocket socket = new DatagramSocket();
                 socket.setBroadcast(true);
-                DatagramPacket packet = new DatagramPacket(magic, magic.length, InetAddress.getByName(subnetBroadcast), 9);
-                socket.send(packet);
+                bindToWifi(socket); // otherwise a VPN can swallow the broadcast
+                for (int round = 0; round < 3; round++) {
+                    for (String target : targets) {
+                        for (int port : new int[]{9, 7}) {
+                            socket.send(new DatagramPacket(magic, magic.length, InetAddress.getByName(target), port));
+                        }
+                    }
+                    Thread.sleep(100);
+                }
                 socket.close();
             } catch (Exception ignored) {}
         }).start();
+    }
+
+    private void bindToWifi(DatagramSocket socket) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            for (Network n : cm.getAllNetworks()) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    n.bindSocket(socket);
+                    return;
+                }
+            }
+        } catch (Exception ignored) {}
     }
 
     public class LgNativeBridge {
@@ -646,11 +783,12 @@ public class MainActivity extends Activity {
         public void sendButton(String name) {
             vibrateTap();
             if (name == null || !BUTTON_PATTERN.matcher(name).matches()) return;
-            if (pointerWs != null) {
-                pointerWs.send("type:button\nname:" + name + "\n\n");
-            } else {
-                requestPointerSocket();
-            }
+            WebSocket p = pointerWs;
+            if (p != null && p.send("type:button\nname:" + name + "\n\n")) return;
+            // No pointer socket yet (or it died): keep the press and open one; it is sent on open
+            pointerWs = null;
+            pendingButton = name;
+            requestPointerSocket();
         }
 
         @JavascriptInterface

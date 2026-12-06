@@ -32,7 +32,8 @@ android {
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             def jksPath = System.getenv("LGTV_JKS_PATH")
-            signingConfig (jksPath != null && !jksPath.isEmpty() ? signingConfigs.releasePrivate : signingConfigs.debug)
+            // Never falls back to the debug key: without LGTV_JKS_PATH the release APK comes out unsigned
+            signingConfig (jksPath != null && !jksPath.isEmpty() ? signingConfigs.releasePrivate : null)
         }
     }
 

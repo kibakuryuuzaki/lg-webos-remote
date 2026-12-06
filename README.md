@@ -24,13 +24,19 @@ LG webOS exposes **SSAP** (Simple Service Access Protocol) over a WebSocket on p
 
 | Measure | Detail |
 |---|---|
-| **No key in the APK** | The `client-key` is created on pairing and stored encrypted with AES-256-GCM using a hardware-backed key from the Android Keystore |
-| **Certificate pinning** | On first pairing the TV certificate must be `CN=LGE TV SSG`, signed by LG's intermediate CA; its SHA-256 is then pinned (trust on first use). A different certificate later is rejected |
+| **No key in the APK** | The `client-key` is created on pairing and stored encrypted with AES-256-GCM using a key from the Android Keystore (hardware-backed where the phone supports it). If that key becomes unreadable, the stored copy is discarded and the app asks to pair again |
+| **Certificate checks** | The TV certificate must be exactly `CN=LGE TV SSG`, signed by LG's intermediate CA; its SHA-256 is pinned once pairing completes, and a different certificate later is rejected (the app shows why) |
+| **Pairing on the TV screen** | Pairing needs **Allow** on the TV itself. A refused or revoked pairing clears the saved key and says so; no answer in 60 s ends the attempt |
 | **Private networks only** | The TV address must be a private IPv4 (192.168.x.x, 10.x.x.x, 172.16–31.x.x) |
 | **Least privilege** | The pairing manifest asks the TV for only the 11 permissions the remote needs |
 | **Locked-down WebView** | `Content-Security-Policy: default-src 'none'`, debugging off, anti-tapjacking (`filterTouchesWhenObscured`), anti task hijacking |
-| **Release hardening** | R8/ProGuard minify + resource shrinking, signed with your own release key |
+| **Release hardening** | R8/ProGuard minify + resource shrinking, signed with your own release key. Without one the release APK is left **unsigned** (never signed with the debug key) |
 | **Idle timeout** | Sockets close after 5 minutes in the background |
+
+### Limits worth knowing
+
+- **TLS encrypts, but it can't prove which TV you reached.** LG uses the same certificate on many webOS models, so anyone with that firmware certificate on your network could present it. The checks above stop random certificates; the real proof that you paired with *your* TV is the prompt on its screen.
+- **Wake-on-LAN** is sent several times to `255.255.255.255` and to the `/24` broadcast, ports 9 and 7, over Wi-Fi.
 
 ## Build the APK
 
@@ -44,7 +50,7 @@ LGTV_SDK_BASE=/path/to/sdk node scripts/build_apk.js
 cd android && gradle assembleRelease
 ```
 
-`build_apk.js` creates a private release keystore in `~/.lgtv-remote/` on first run (never inside the repo) and writes `lg-webos-remote.apk` to the project folder.
+`build_apk.js` creates a private release keystore in `~/.lgtv-remote/` on first run (never inside the repo) and writes `lg-webos-remote.apk` to the project folder. The keystore password is kept next to it in `lgtv-keystore.json` (file mode 600 on Linux/macOS) and is passed to `keytool` through an environment variable, never on the command line. With option B, set `LGTV_JKS_PATH`, `LGTV_JKS_PASS` and `LGTV_JKS_ALIAS`, or the APK comes out unsigned.
 
 ## First use
 
@@ -62,7 +68,9 @@ LG_TV_IP=192.168.1.100 node scripts/tv_cli.js btn HOME
 LG_TV_IP=192.168.1.100 node scripts/tv_cli.js off
 ```
 
-Node 22+ (uses the built-in WebSocket). The pairing key is saved in `~/.lgtv-remote/lgtv-key.json`.
+Node 18+, no dependencies. It only talks WSS on port 3001 to a private IP, checks the LG certificate before sending anything, asks for the same permissions as the app (plus on-screen toasts), and gives up after 60 s. The pairing key is saved in `~/.lgtv-remote/lgtv-key.json`, readable only by you.
+
+Thanks to Grok (xAI) for the security review behind the 2026-12-06 fixes.
 
 ## License
 
