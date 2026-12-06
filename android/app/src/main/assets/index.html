@@ -442,17 +442,21 @@
     <!-- ABA 4: CONFIGURAÇÃO -->
     <div id="tab-config" class="tab-pane">
       <div class="section-label">Conexão Wi-Fi com a TV LG</div>
-      <div class="section-label">IP da TV</div>
+      <div class="row">
+        <div class="btn" style="background:#2563EB" onclick="nativeCall('discover')">🔍 Procurar TV na rede</div>
+      </div>
+      <div id="tvList"></div>
+      <div class="section-label">IP da TV (achado sozinho; digite só se a busca falhar)</div>
       <div class="input-group">
-        <input id="cfgIp" type="text" value="192.168.1.100" />
+        <input id="cfgIp" type="text" value="" placeholder="ex.: 192.168.0.20" />
       </div>
       <div class="section-label">Porta WebSocket (Fixada em 3001 WSS TLS + Pin SHA-256)</div>
       <div class="input-group">
         <input id="cfgPort" type="text" value="3001" readonly style="color:#9CA3AF" />
       </div>
-      <div class="section-label">MAC da TV (Wake-on-LAN)</div>
+      <div class="section-label">MAC da TV (Wake-on-LAN; lido da TV após o pareamento)</div>
       <div class="input-group">
-        <input id="cfgMac" type="text" value="AA:BB:CC:DD:EE:FF" />
+        <input id="cfgMac" type="text" value="" placeholder="AA:BB:CC:DD:EE:FF" />
       </div>
       <div class="row" style="margin-top:14px">
         <div class="btn" style="background:#2563EB" onclick="saveConfig()">Salvar e Conectar</div>
@@ -586,6 +590,19 @@
       if (d.ip) document.getElementById('cfgIp').value = d.ip;
       if (d.port) document.getElementById('cfgPort').value = d.port;
       if (d.mac) document.getElementById('cfgMac').value = d.mac;
+    }
+    if (evt.type === 'tvs' && evt.data && Array.isArray(evt.data.tvs)) {
+      const box = document.getElementById('tvList');
+      box.innerHTML = '';
+      evt.data.tvs.forEach(tv => {
+        const div = document.createElement('div');
+        div.className = 'app-card';
+        div.style.borderLeftColor = '#2563EB';
+        div.style.marginTop = '8px';
+        div.textContent = (tv.name || 'TV LG webOS') + ' · ' + tv.ip;
+        div.onclick = () => { if (window.LgNative) window.LgNative.useFoundTv(tv.ip); };
+        box.appendChild(div);
+      });
     }
     if (evt.type === 'volume' && evt.data) {
       const v = evt.data;

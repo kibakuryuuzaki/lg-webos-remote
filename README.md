@@ -11,6 +11,7 @@ The app UI is in Portuguese (pt-BR).
 - One-tap shortcuts: YouTube, Netflix, Prime Video, Globoplay, Spotify, browser
 - HDMI inputs and the list of installed apps
 - **Wake-on-LAN** to turn the TV on (UDP magic packet), power off over the network
+- **Finds the TV by itself** (SSDP): no IP to type, and if the router gives the TV a new IP the app searches again and reconnects
 
 ## How it talks to the TV
 
@@ -20,6 +21,8 @@ LG webOS exposes **SSAP** (Simple Service Access Protocol) over a WebSocket on p
 2. sends `ssap://` requests on the main socket (volume, apps, inputs, text);
 3. opens the TV's secondary **pointer input socket** for button presses (arrows, OK, Back, Home, colors, numbers), which have no direct `ssap://` URI.
 
+**Finding the TV.** The app sends an SSDP `M-SEARCH` for `urn:lge-com:service:webos-second-screen:1` to `239.255.255.250:1900` on the Wi-Fi, the same search LG's own apps use. Each webOS TV answers with its IP, a stable `uuid` and its name. One TV is used directly; with several, the app lists them to pick. The `uuid` of the paired TV is saved, so when a connection fails the app searches once and follows the TV to its new IP. After pairing, the TV's MAC address (for Wake-on-LAN) is read with `ssap://com.webos.service.connectionmanager/getinfo`, choosing the interface that has the connected IP. A TV in standby doesn't answer the search; Wake-on-LAN wakes it.
+
 ## Security
 
 | Measure | Detail |
@@ -27,8 +30,8 @@ LG webOS exposes **SSAP** (Simple Service Access Protocol) over a WebSocket on p
 | **No key in the APK** | The `client-key` is created on pairing and stored encrypted with AES-256-GCM using a key from the Android Keystore (hardware-backed where the phone supports it). If that key becomes unreadable, the stored copy is discarded and the app asks to pair again |
 | **Certificate checks** | The TV certificate must be exactly `CN=LGE TV SSG`, signed by LG's intermediate CA; its SHA-256 is pinned once pairing completes, and a different certificate later is rejected (the app shows why) |
 | **Pairing on the TV screen** | Pairing needs **Allow** on the TV itself. A refused or revoked pairing clears the saved key and says so; no answer in 60 s ends the attempt |
-| **Private networks only** | The TV address must be a private IPv4 (192.168.x.x, 10.x.x.x, 172.16–31.x.x) |
-| **Least privilege** | The pairing manifest asks the TV for only the 11 permissions the remote needs |
+| **Private networks only** | The TV address must be a private IPv4 (192.168.x.x, 10.x.x.x, 172.16–31.x.x). The SSDP search accepts only answers from private IPs that announce the webOS service, and the list shown to pick from is the only source the app connects to |
+| **Least privilege** | The pairing manifest asks the TV for only the 12 permissions the remote needs (`READ_NETWORK_STATE` is only for reading the MAC) |
 | **Locked-down WebView** | `Content-Security-Policy: default-src 'none'`, debugging off, anti-tapjacking (`filterTouchesWhenObscured`), anti task hijacking |
 | **Release hardening** | R8/ProGuard minify + resource shrinking, signed with your own release key. Without one the release APK is left **unsigned** (never signed with the debug key) |
 | **Idle timeout** | Sockets close after 5 minutes in the background |
@@ -56,8 +59,10 @@ cd android && gradle assembleRelease
 
 1. Phone and TV on the same Wi-Fi.
 2. On the TV: **Settings → General → Devices → External Devices → TV On With Mobile** (needed for Wake-on-LAN).
-3. Open the app → settings → enter the TV's **IP** and **MAC address** (both are in the TV's network settings) → **Salvar e Conectar**.
-4. Accept the pairing prompt on the TV.
+3. Open the app with the TV on. It finds the TV by itself (or tap **⚙️ TV → Procurar TV na rede** and pick it).
+4. Accept the pairing prompt on the TV. The MAC for Wake-on-LAN is read from the TV after pairing.
+
+If the search finds nothing (some routers block multicast), type the TV's IP in ⚙️ TV → **Salvar e Conectar**. It's in the TV's network settings.
 
 ## CLI
 

@@ -8,6 +8,7 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.http.SslCertificate;
+import android.net.wifi.WifiManager;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.os.Handler;
@@ -31,6 +32,8 @@ import org.json.JSONObject;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.SocketTimeoutException;
+import java.net.URLDecoder;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
@@ -38,9 +41,12 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -77,6 +83,8 @@ public class MainActivity extends Activity {
     private static final Pattern POINTER_PATH_PATTERN = Pattern.compile("^/resources/[A-Za-z0-9._/-]+/netinput\\.pointer\\.sock$");
     private static final Pattern APP_ID_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,80}$");
     private static final Pattern HDMI_PATTERN = Pattern.compile("^HDMI_[1-4]$");
+    private static final Pattern UUID_PATTERN = Pattern.compile("^[A-Za-z0-9-]{1,64}$");
+    private static final String SSDP_ST = "urn:lge-com:service:webos-second-screen:1";
 
     private static final Set<String> ALLOWED_SSAP_URIS = new HashSet<>(Arrays.asList(
         "ssap://system/turnOff",
@@ -109,9 +117,19 @@ public class MainActivity extends Activity {
     private final Handler bgHandler = new Handler(Looper.getMainLooper());
     private final Runnable bgDisconnectTask = this::disconnectSockets;
 
-    private String currentIp = "192.168.1.100";
+    private String currentIp = "";           // empty until the TV is found on the network or typed in
     private final String currentPort = "3001"; // Fixado em WSS TLS 3001
-    private String currentMac = "AA:BB:CC:DD:EE:FF";
+    private String currentMac = "";          // read from the TV after pairing (or typed in)
+    private String tvUuid = "";              // SSDP id of the paired TV: finds it again if its IP changes
+    private volatile boolean discovering = false;
+    private volatile boolean autoRescanDone = false; // one automatic search per failed-connection streak
+    private final List<FoundTv> lastFound = new ArrayList<>();
+
+    /** A TV that answered the SSDP search. */
+    private static final class FoundTv {
+        final String ip, name, uuid;
+        FoundTv(String ip, String name, String uuid) { this.ip = ip; this.name = name; this.uuid = uuid; }
+    }
     private String currentClientKey = "";
     private String pinnedLeafSha256 = DEFAULT_LEAF_SHA256;
     private int reqId = 1;
@@ -137,10 +155,11 @@ public class MainActivity extends Activity {
         window.setNavigationBarColor(Color.parseColor("#11141C"));
 
         prefs = getSharedPreferences("lgtv_sec_prefs", Context.MODE_PRIVATE);
-        String savedIp = prefs.getString("ip", "192.168.1.100");
-        currentIp = isValidPrivateIpv4(savedIp) ? savedIp : "192.168.1.100";
-        String savedMac = prefs.getString("mac", "AA:BB:CC:DD:EE:FF");
-        currentMac = isValidMac(savedMac) ? savedMac : "AA:BB:CC:DD:EE:FF";
+        String savedIp = prefs.getString("ip", "");
+        currentIp = isValidPrivateIpv4(savedIp) ? savedIp : "";
+        String savedMac = prefs.getString("mac", "");
+        currentMac = isValidMac(savedMac) ? savedMac : "";
+        tvUuid = prefs.getString("tv_uuid", "");
         pinnedLeafSha256 = prefs.getString("cert_pin_sha256", DEFAULT_LEAF_SHA256);
         currentClientKey = loadEncryptedClientKey();
 
@@ -179,7 +198,7 @@ public class MainActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 pageLoaded = true;
                 pushConfigToUi();
-                connectTv(currentIp, currentClientKey);
+                connectOrDiscover();
             }
         });
 
@@ -192,7 +211,7 @@ public class MainActivity extends Activity {
         super.onStart();
         bgHandler.removeCallbacks(bgDisconnectTask);
         if (pageLoaded && !isConnected) {
-            connectTv(currentIp, currentClientKey);
+            connectOrDiscover();
         }
     }
 
@@ -468,7 +487,13 @@ public class MainActivity extends Activity {
             public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                 if (gen != connGen) return;
                 bgHandler.removeCallbacks(registerTimeout);
-                sendStatus("error", "Sem conexão (" + currentIp + ":" + currentPort + ")" + describeFailure(t));
+                String why = describeFailure(t);
+                sendStatus("error", "Sem conexão (" + currentIp + ":" + currentPort + ")" + why);
+                // The TV may have a new IP (DHCP): look for it once, unless the certificate was the problem
+                if (!autoRescanDone && !why.startsWith(": certificado")) {
+                    autoRescanDone = true;
+                    discoverTv(true);
+                }
             }
 
             @Override
@@ -480,7 +505,7 @@ public class MainActivity extends Activity {
         });
     }
 
-    // Manifesto SSAP enxuto: mínimo privilégio (apenas as 11 permissões necessárias)
+    // Manifesto SSAP enxuto: mínimo privilégio (12 permissões; READ_NETWORK_STATE lê o MAC para o Wake-on-LAN)
     private void sendRegisterPacket(WebSocket ws) {
         try {
             String[] perms = new String[]{
@@ -494,7 +519,8 @@ public class MainActivity extends Activity {
                 "CONTROL_TV_SCREEN",
                 "LAUNCH",
                 "READ_CURRENT_CHANNEL",
-                "READ_INSTALLED_APPS"
+                "READ_INSTALLED_APPS",
+                "READ_NETWORK_STATE"
             };
             JSONArray permArr = new JSONArray();
             for (String p : perms) permArr.put(p);
@@ -562,10 +588,12 @@ public class MainActivity extends Activity {
                 }
                 currentClientKey = key;
                 boolean saved = saveEncryptedClientKey(currentClientKey);
+                autoRescanDone = false;
                 sendStatus("connected", "Conectado (WSS Pin) · " + currentIp + (saved ? "" : " · chave não salva: a TV vai pedir pareamento de novo"));
                 requestPointerSocket();
                 subscribeVolume();
                 requestInstalledApps();
+                requestNetworkInfo();
                 return;
             }
 
@@ -580,6 +608,11 @@ public class MainActivity extends Activity {
                     sendStatus(isConnected ? "connected" : "error", "A TV recusou o comando (" + uri.replace("ssap://", "") + "): " + msg.optString("error", "erro"));
                 }
                 return;
+            }
+
+            if ("net_info".equals(id)) {
+                if (payload != null && !"error".equals(type)) saveMacFromTv(payload);
+                return; // older TVs without this call keep the MAC typed by hand
             }
 
             if (("ptr_req".equals(id) || "apps_req".equals(id) || "vol_sub".equals(id)) && "error".equals(type)) {
@@ -616,6 +649,160 @@ public class MainActivity extends Activity {
 
     private void requestInstalledApps() {
         sendSsapInternal("apps_req", "request", "ssap://com.webos.applicationManager/listLaunchPoints", new JSONObject());
+    }
+
+    private void requestNetworkInfo() {
+        sendSsapInternal("net_info", "request", "ssap://com.webos.service.connectionmanager/getinfo", new JSONObject());
+    }
+
+    /** Saves the MAC of the TV interface that has the IP we are connected to (wired or Wi-Fi). */
+    private void saveMacFromTv(JSONObject info) {
+        String mac = "";
+        for (String k : new String[]{"wiredInfo", "wifiInfo"}) {
+            JSONObject nic = info.optJSONObject(k);
+            if (nic == null) continue;
+            String m = nic.optString("macAddress", "");
+            if (!isValidMac(m)) continue;
+            if (currentIp.equals(nic.optString("ipAddress", ""))) { mac = m; break; }
+            if (mac.isEmpty() && "connected".equals(nic.optString("state", ""))) mac = m;
+        }
+        if (mac.isEmpty()) return;
+        mac = mac.replace('-', ':').toUpperCase(Locale.ROOT);
+        if (mac.equals(currentMac)) return;
+        currentMac = mac;
+        prefs.edit().putString("mac", currentMac).apply();
+        sendStatus("connected", "Conectado (WSS Pin) · " + currentIp + " · MAC lido da TV");
+    }
+
+    /** Connects to the saved IP, or searches the network when there is none yet. */
+    private void connectOrDiscover() {
+        if (isValidPrivateIpv4(currentIp)) connectTv(currentIp, currentClientKey);
+        else discoverTv(false);
+    }
+
+    /** SSDP search for LG webOS TVs on the Wi-Fi. Runs on a background thread. */
+    private void discoverTv(final boolean auto) {
+        if (discovering) return;
+        discovering = true;
+        if (!auto) sendStatus("connecting", "Procurando a TV na rede Wi-Fi...");
+        new Thread(() -> {
+            List<FoundTv> tvs = ssdpSearch(3500);
+            runOnUiThread(() -> {
+                discovering = false;
+                onDiscovery(tvs, auto);
+            });
+        }).start();
+    }
+
+    private void onDiscovery(List<FoundTv> tvs, boolean auto) {
+        synchronized (lastFound) {
+            lastFound.clear();
+            lastFound.addAll(tvs);
+        }
+        try {
+            JSONArray arr = new JSONArray();
+            for (FoundTv t : tvs) {
+                JSONObject o = new JSONObject();
+                o.put("ip", t.ip);
+                o.put("name", t.name);
+                o.put("uuid", t.uuid);
+                arr.put(o);
+            }
+            JSONObject data = new JSONObject();
+            data.put("tvs", arr);
+            emitToUi("tvs", data);
+        } catch (Exception ignored) {}
+
+        FoundTv pick = null;
+        for (FoundTv t : tvs) {
+            if (!tvUuid.isEmpty() && tvUuid.equals(t.uuid)) { pick = t; break; }
+        }
+        if (pick == null && tvs.size() == 1) pick = tvs.get(0);
+
+        if (pick != null) {
+            if (auto && pick.ip.equals(currentIp)) {
+                sendStatus("error", "A TV está em " + currentIp + " mas não aceitou a conexão. Tente de novo em instantes.");
+                return;
+            }
+            useTv(pick);
+        } else if (tvs.size() > 1) {
+            sendStatus("error", "Achei " + tvs.size() + " TVs LG: escolha a sua na aba ⚙️ TV.");
+        } else {
+            sendStatus("error", "Nenhuma TV LG respondeu na rede. Confira se ela está ligada e no mesmo Wi-Fi"
+                + (isValidMac(currentMac) ? " (o botão ligar usa Wake-on-LAN)." : "."));
+        }
+    }
+
+    private void useTv(FoundTv tv) {
+        currentIp = tv.ip;
+        if (!tv.uuid.isEmpty()) tvUuid = tv.uuid;
+        prefs.edit().putString("ip", currentIp).putString("tv_uuid", tvUuid).apply();
+        connectTv(currentIp, currentClientKey);
+    }
+
+    private List<FoundTv> ssdpSearch(int millis) {
+        List<FoundTv> found = new ArrayList<>();
+        WifiManager.MulticastLock lock = null;
+        DatagramSocket s = null;
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                lock = wm.createMulticastLock("lgtv-ssdp");
+                lock.setReferenceCounted(false);
+                lock.acquire();
+            }
+            s = new DatagramSocket();
+            bindToWifi(s);
+            s.setSoTimeout(300);
+            byte[] query = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\n"
+                + "MX: 2\r\nST: " + SSDP_ST + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+            InetAddress group = InetAddress.getByName("239.255.255.250");
+            byte[] buf = new byte[4096];
+            long end = System.currentTimeMillis() + millis;
+            long nextSend = 0;
+            int sends = 0;
+            while (System.currentTimeMillis() < end) {
+                if (sends < 3 && System.currentTimeMillis() >= nextSend) {
+                    s.send(new DatagramPacket(query, query.length, group, 1900));
+                    sends++;
+                    nextSend = System.currentTimeMillis() + 800;
+                }
+                DatagramPacket p = new DatagramPacket(buf, buf.length);
+                try { s.receive(p); } catch (SocketTimeoutException e) { continue; }
+                String ip = p.getAddress().getHostAddress();
+                if (!isValidPrivateIpv4(ip)) continue;
+                String resp = new String(p.getData(), 0, p.getLength(), StandardCharsets.UTF_8);
+                String name = "", uuid = "";
+                boolean isLg = false;
+                for (String line : resp.split("\r?\n")) {
+                    int c = line.indexOf(':');
+                    if (c <= 0) continue;
+                    String key = line.substring(0, c).trim().toLowerCase(Locale.ROOT);
+                    String val = line.substring(c + 1).trim();
+                    if (key.equals("st") && val.equalsIgnoreCase(SSDP_ST)) isLg = true;
+                    if (key.equals("usn") && val.startsWith("uuid:")) {
+                        int e = val.indexOf("::");
+                        String u = e > 5 ? val.substring(5, e) : val.substring(5);
+                        if (UUID_PATTERN.matcher(u).matches()) uuid = u;
+                    }
+                    if (key.equals("dlnadevicename.lge.com")) {
+                        try { name = URLDecoder.decode(val, "UTF-8"); } catch (Exception ignored) { name = val; }
+                    }
+                }
+                if (!isLg) continue;
+                boolean dup = false;
+                for (FoundTv t : found) dup |= t.ip.equals(ip);
+                if (dup) continue;
+                name = name.replaceAll("[\\p{Cntrl}<>]", "").trim();
+                if (name.length() > 60) name = name.substring(0, 60);
+                found.add(new FoundTv(ip, name.isEmpty() ? "TV LG webOS" : name, uuid));
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (s != null) s.close();
+            if (lock != null) try { lock.release(); } catch (Exception ignored) {}
+        }
+        return found;
     }
 
     // Prevenção contra SSRF: garante que o socketPath de ponteiro aponta exclusivamente para wss://<currentIp>:3001/resources/...
@@ -683,7 +870,7 @@ public class MainActivity extends Activity {
     }
 
     private void sendWakeOnLan(String macStr) {
-        if (!isValidMac(macStr) || !isValidPrivateIpv4(currentIp)) return;
+        if (!isValidMac(macStr)) return;
         new Thread(() -> {
             try {
                 String clean = macStr.replace(":", "").replace("-", "").trim();
@@ -696,8 +883,12 @@ public class MainActivity extends Activity {
                 for (int i = 6; i < magic.length; i += 6) {
                     System.arraycopy(macBytes, 0, magic, i, 6);
                 }
-                String[] octets = currentIp.split("\\.");
-                String[] targets = { "255.255.255.255", octets[0] + "." + octets[1] + "." + octets[2] + ".255" };
+                List<String> targets = new ArrayList<>();
+                targets.add("255.255.255.255");
+                if (isValidPrivateIpv4(currentIp)) {
+                    String[] octets = currentIp.split("\\.");
+                    targets.add(octets[0] + "." + octets[1] + "." + octets[2] + ".255");
+                }
 
                 DatagramSocket socket = new DatagramSocket();
                 socket.setBroadcast(true);
@@ -740,15 +931,16 @@ public class MainActivity extends Activity {
         public void saveAndConnect(String ip, String port, String mac) {
             vibrateTap();
             if (!isValidPrivateIpv4(ip)) {
-                sendStatus("error", "Bloqueado: informe apenas IP privado (ex.: 192.168.1.100)");
+                sendStatus("error", "Bloqueado: informe apenas IP privado (ex.: 192.168.0.20) ou use Procurar TV");
                 return;
             }
-            if (!isValidMac(mac)) {
-                sendStatus("error", "Formato de MAC inválido (use AA:BB:CC:DD:EE:FF)");
+            String m = mac == null ? "" : mac.trim();
+            if (!m.isEmpty() && !isValidMac(m)) {
+                sendStatus("error", "Formato de MAC inválido (use AA:BB:CC:DD:EE:FF ou deixe em branco)");
                 return;
             }
             currentIp = ip.trim();
-            currentMac = mac.trim().toUpperCase();
+            currentMac = m.replace('-', ':').toUpperCase(Locale.ROOT);
             prefs.edit()
                 .putString("ip", currentIp)
                 .putString("mac", currentMac)
@@ -759,7 +951,27 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void reconnect() {
             vibrateTap();
-            connectTv(currentIp, currentClientKey);
+            autoRescanDone = false;
+            connectOrDiscover();
+        }
+
+        @JavascriptInterface
+        public void discover() {
+            vibrateTap();
+            discoverTv(false);
+        }
+
+        /** Picks one TV from the last search (only IPs that really answered are accepted). */
+        @JavascriptInterface
+        public void useFoundTv(String ip) {
+            vibrateTap();
+            FoundTv pick = null;
+            synchronized (lastFound) {
+                for (FoundTv t : lastFound) if (t.ip.equals(ip)) pick = t;
+            }
+            if (pick == null) return;
+            final FoundTv chosen = pick;
+            runOnUiThread(() -> useTv(chosen));
         }
 
         @JavascriptInterface
@@ -769,7 +981,8 @@ public class MainActivity extends Activity {
             pinnedLeafSha256 = ""; // Permite re-pinar (TOFU) ao parear de novo
             saveEncryptedClientKey("");
             prefs.edit().remove("cert_pin_sha256").apply();
-            connectTv(currentIp, "");
+            if (isValidPrivateIpv4(currentIp)) connectTv(currentIp, "");
+            else discoverTv(false);
         }
 
         @JavascriptInterface

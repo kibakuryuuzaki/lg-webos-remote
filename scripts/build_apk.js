@@ -82,8 +82,9 @@ fs.rmSync(BUILD_DIR, { recursive: true, force: true });
 fs.cpSync(SRC_NATIVE, BUILD_DIR, { recursive: true });
 
 const gradleBat = path.join(SDK_BASE, 'gradle-8.5', 'bin', 'gradle.bat');
-// .bat files need cmd.exe; the paths were checked above, and each argument is passed separately.
-execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${gradleBat}" -p "${BUILD_DIR}" assembleRelease --no-daemon`], {
+// .bat files need cmd.exe; the paths were checked above. With /s, cmd strips the outer pair of
+// quotes, so the whole command is wrapped once more (otherwise a path with a space breaks).
+execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `""${gradleBat}" -p "${BUILD_DIR}" assembleRelease --no-daemon"`], {
   stdio: 'inherit',
   windowsVerbatimArguments: true,
   env: {
